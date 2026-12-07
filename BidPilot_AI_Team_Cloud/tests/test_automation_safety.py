@@ -317,7 +317,7 @@ def test_abandoned_sending_reservations_become_uncertain_without_retry(safety_da
         ])
         session.commit()
 
-    assert worker.recover_stale_bid_reservations(now=clock[0]) == 1
+    assert worker.recover_stale_automation_reservations(now=clock[0]) == 1
     with sessions() as session:
         old = session.query(db.Bid).filter_by(job_id=old_job).one()
         recent = session.query(db.Bid).filter_by(job_id=recent_job).one()
@@ -335,7 +335,7 @@ def test_abandoned_sending_reservations_become_uncertain_without_retry(safety_da
     assert main.run_autobid_cycle(uid)['submitted'] == 0
     api.place_bid.assert_not_called()
     proposer.assert_not_called()
-    assert worker.recover_stale_bid_reservations(now=clock[0]) == 0
+    assert worker.recover_stale_automation_reservations(now=clock[0]) == 0
 
 
 def test_abandoned_chat_sends_become_uncertain_without_duplicate_message(safety_database):
@@ -351,7 +351,7 @@ def test_abandoned_chat_sends_become_uncertain_without_duplicate_message(safety_
         ])
         session.commit()
 
-    assert worker.recover_stale_bid_reservations(now=clock[0]) == 1
+    assert worker.recover_stale_automation_reservations(now=clock[0]) == 1
     with sessions() as session:
         old = session.query(db.ChatGreeted).filter_by(thread_id='7001').one()
         recent = session.query(db.ChatGreeted).filter_by(thread_id='7002').one()
@@ -360,14 +360,14 @@ def test_abandoned_chat_sends_become_uncertain_without_duplicate_message(safety_
         events = session.query(db.Audit).filter_by(user_id=uid, action='auto_chat_uncertain').all()
         assert len(events) == 1
         assert 'no automatic retry' in events[0].message
-    assert worker.recover_stale_bid_reservations(now=clock[0]) == 0
+    assert worker.recover_stale_automation_reservations(now=clock[0]) == 0
 
 
 
 def test_worker_scheduler_runs_stale_bid_recovery_on_startup(safety_database, monkeypatch):
     _, _, _, clock = safety_database
     recovery = Mock(return_value=0)
-    monkeypatch.setattr(worker, 'recover_stale_bid_reservations', recovery)
+    monkeypatch.setattr(worker, 'recover_stale_automation_reservations', recovery)
     monkeypatch.setattr(worker, 'active_accounts', lambda now: [])
     scheduler = worker.WorkerScheduler(max_workers=1)
     try:
