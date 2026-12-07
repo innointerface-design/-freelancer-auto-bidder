@@ -8,7 +8,7 @@ import time
 from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 
-from .db import init_db, SessionLocal, User, Connection, WorkerHeartbeat, Bid, PLATFORM_AUTO, SCAN_SECONDS, audit
+from .db import init_db, SessionLocal, User, Connection, WorkerHeartbeat, Bid, ChatGreeted, PLATFORM_AUTO, SCAN_SECONDS, audit
 from .main import perform_scan, run_autobid_cycle, run_autochat_cycle
 from .billing_lifecycle import expire_subscriptions
 
@@ -47,6 +47,20 @@ def recover_stale_bid_reservations(*, now=None, stale_after=STALE_BID_RESERVATIO
                     session, user_id, 'bid_uncertain',
                     f'Abandoned bid reservation #{bid_id} for project #{job_id}; '
                     'the external result is unknown. Check Freelancer manually before any retry.'
+                )
+                recovered += 1
+        chat_candidates = session.query(ChatGreeted.id, ChatGreeted.user_id, ChatGreeted.thread_id).filter(
+            ChatGreeted.status == 'sending', ChatGreeted.replied_at <= cutoff
+        ).all()
+        for record_id, user_id, thread_id in chat_candidates:
+            changed = session.query(ChatGreeted).filter(
+                ChatGreeted.id == record_id, ChatGreeted.status == 'sending', ChatGreeted.replied_at <= cutoff
+            ).update({'status': 'uncertain'}, synchronize_session=False)
+            if changed == 1:
+                audit(
+                    session, user_id, 'auto_chat_uncertain',
+                    f'Abandoned chat reservation #{record_id} for thread #{thread_id}; '
+                    'the external result is unknown. Check Freelancer manually; no automatic retry.'
                 )
                 recovered += 1
         if recovered:
