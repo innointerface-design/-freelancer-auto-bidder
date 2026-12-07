@@ -8,7 +8,7 @@ import time
 from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 
-from .db import init_db, SessionLocal, User, Connection, WorkerHeartbeat, PLATFORM_AUTO, SCAN_SECONDS
+from .db import init_db, SessionLocal, User, Connection, WorkerHeartbeat, Bid, PLATFORM_AUTO, SCAN_SECONDS, audit
 from .main import perform_scan, run_autobid_cycle, run_autochat_cycle
 from .billing_lifecycle import expire_subscriptions
 
@@ -18,6 +18,40 @@ HEARTBEAT_SECONDS = 10
 MAX_CONCURRENT_ACCOUNTS = 4
 PENDING_CHECK_SECONDS = 5
 EXPIRY_CHECK_SECONDS = 30
+BID_RECOVERY_CHECK_SECONDS = 30
+STALE_BID_RESERVATION_SECONDS = 300
+
+
+def recover_stale_bid_reservations(*, now=None, stale_after=STALE_BID_RESERVATION_SECONDS):
+    """Move abandoned sends to uncertain; never retry a request with an unknown outcome.
+
+    A live dispatch refreshes Bid.updated immediately before outbound I/O. The
+    five-minute grace period is comfortably longer than the Freelancer client's
+    bounded HTTP timeout. Conditional updates make this safe with multiple
+    workers and with a dispatch that claims the reservation concurrently.
+    """
+    now = int(time.time() if now is None else now)
+    stale_after = max(STALE_BID_RESERVATION_SECONDS, int(stale_after))
+    cutoff = now - stale_after
+    recovered = 0
+    with SessionLocal() as session:
+        candidates = session.query(Bid.id, Bid.user_id, Bid.job_id).filter(
+            Bid.status == 'sending', Bid.updated <= cutoff
+        ).all()
+        for bid_id, user_id, job_id in candidates:
+            changed = session.query(Bid).filter(
+                Bid.id == bid_id, Bid.status == 'sending', Bid.updated <= cutoff
+            ).update({'status': 'uncertain', 'intent': ''}, synchronize_session=False)
+            if changed == 1:
+                audit(
+                    session, user_id, 'bid_uncertain',
+                    f'Abandoned bid reservation #{bid_id} for project #{job_id}; '
+                    'the external result is unknown. Check Freelancer manually before any retry.'
+                )
+                recovered += 1
+        if recovered:
+            session.commit()
+    return recovered
 
 
 def active_accounts(now):
@@ -59,6 +93,7 @@ def once():
     """Single sequential pass, useful for operator diagnostics and existing callers."""
     now = int(time.time())
     expire_subscriptions(now=now)
+    recover_stale_bid_reservations(now=now)
     for uid, last_scan, claim_until, _, _ in active_accounts(now):
         if int(claim_until or 0) > now:
             continue
@@ -89,6 +124,7 @@ class WorkerScheduler:
         self._last_dispatched = {}
         self._heartbeat_at = None
         self._expiry_at = None
+        self._bid_recovery_at = None
         self._closed = False
 
     def _run_account(self, uid, scan_due):
@@ -110,6 +146,11 @@ class WorkerScheduler:
         if self._expiry_at is None or monotonic - self._expiry_at >= EXPIRY_CHECK_SECONDS:
             expire_subscriptions(now=now)
             self._expiry_at = monotonic
+        if self._bid_recovery_at is None or monotonic - self._bid_recovery_at >= BID_RECOVERY_CHECK_SECONDS:
+            recovered = recover_stale_bid_reservations(now=now)
+            if recovered:
+                log.warning('Recovered %s abandoned bid reservation(s) as uncertain; reconcile them in Freelancer before retrying', recovered)
+            self._bid_recovery_at = monotonic
         for uid, future in list(self.in_flight.items()):
             if not future.done():
                 continue
