@@ -338,6 +338,32 @@ def test_abandoned_sending_reservations_become_uncertain_without_retry(safety_da
     assert worker.recover_stale_bid_reservations(now=clock[0]) == 0
 
 
+def test_abandoned_chat_sends_become_uncertain_without_duplicate_message(safety_database):
+    sessions, uid, _, clock = safety_database
+    with sessions() as session:
+        session.add_all([
+            db.ChatGreeted(user_id=uid, thread_id='7001', project_id='9901',
+                           reply_text='Thanks for reaching out.', status='sending',
+                           replied_at=clock[0] - worker.STALE_BID_RESERVATION_SECONDS - 1),
+            db.ChatGreeted(user_id=uid, thread_id='7002', project_id='9902',
+                           reply_text='Thanks for reaching out.', status='sending',
+                           replied_at=clock[0] - worker.STALE_BID_RESERVATION_SECONDS + 1),
+        ])
+        session.commit()
+
+    assert worker.recover_stale_bid_reservations(now=clock[0]) == 1
+    with sessions() as session:
+        old = session.query(db.ChatGreeted).filter_by(thread_id='7001').one()
+        recent = session.query(db.ChatGreeted).filter_by(thread_id='7002').one()
+        assert old.status == 'uncertain'
+        assert recent.status == 'sending'
+        events = session.query(db.Audit).filter_by(user_id=uid, action='auto_chat_uncertain').all()
+        assert len(events) == 1
+        assert 'no automatic retry' in events[0].message
+    assert worker.recover_stale_bid_reservations(now=clock[0]) == 0
+
+
+
 def test_worker_scheduler_runs_stale_bid_recovery_on_startup(safety_database, monkeypatch):
     _, _, _, clock = safety_database
     recovery = Mock(return_value=0)
