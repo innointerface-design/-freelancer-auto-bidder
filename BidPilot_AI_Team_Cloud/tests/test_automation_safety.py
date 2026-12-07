@@ -300,3 +300,56 @@ def test_stale_rate_limit_preserves_wait_without_poisoning_new_connection(safety
         with pytest.raises(main.HTTPException) as failure:
             main.require_freelancer_available(connection, user)
         assert failure.value.status_code == 429
+
+
+def test_abandoned_sending_reservations_become_uncertain_without_retry(safety_database, monkeypatch):
+    sessions, uid, _, clock = safety_database
+    old_job = add_job(sessions, uid, 9901)
+    recent_job = add_job(sessions, uid, 9902)
+    with sessions() as session:
+        session.add_all([
+            db.Bid(user_id=uid, job_id=old_job, amount=60, proposal=draft().proposal,
+                   status='sending', source='auto', intent='old-dispatch-nonce',
+                   updated=clock[0] - worker.STALE_BID_RESERVATION_SECONDS - 1),
+            db.Bid(user_id=uid, job_id=recent_job, amount=60, proposal=draft().proposal,
+                   status='sending', source='manual', intent='live-dispatch-nonce',
+                   updated=clock[0] - worker.STALE_BID_RESERVATION_SECONDS + 1),
+        ])
+        session.commit()
+
+    assert worker.recover_stale_bid_reservations(now=clock[0]) == 1
+    with sessions() as session:
+        old = session.query(db.Bid).filter_by(job_id=old_job).one()
+        recent = session.query(db.Bid).filter_by(job_id=recent_job).one()
+        assert old.status == 'uncertain' and old.intent == ''
+        assert recent.status == 'sending' and recent.intent == 'live-dispatch-nonce'
+        events = session.query(db.Audit).filter_by(user_id=uid, action='bid_uncertain').all()
+        assert len(events) == 1
+        assert 'Check Freelancer manually' in events[0].message
+
+    # Uncertain attempts remain excluded from the queue; recovery never resends.
+    api = Mock()
+    proposer = Mock(side_effect=AssertionError('Recovered bid must not be regenerated'))
+    monkeypatch.setattr(main, 'get_client', lambda *args: api)
+    monkeypatch.setattr(main, 'ai_proposal', proposer)
+    assert main.run_autobid_cycle(uid)['submitted'] == 0
+    api.place_bid.assert_not_called()
+    proposer.assert_not_called()
+    assert worker.recover_stale_bid_reservations(now=clock[0]) == 0
+
+
+def test_worker_scheduler_runs_stale_bid_recovery_on_startup(safety_database, monkeypatch):
+    _, _, _, clock = safety_database
+    recovery = Mock(return_value=0)
+    monkeypatch.setattr(worker, 'recover_stale_bid_reservations', recovery)
+    monkeypatch.setattr(worker, 'active_accounts', lambda now: [])
+    scheduler = worker.WorkerScheduler(max_workers=1)
+    try:
+        scheduler.tick(0)
+        recovery.assert_called_once_with(now=clock[0])
+        scheduler.tick(1)
+        recovery.assert_called_once()
+        scheduler.tick(worker.BID_RECOVERY_CHECK_SECONDS + 1)
+        assert recovery.call_count == 2
+    finally:
+        scheduler.close()
