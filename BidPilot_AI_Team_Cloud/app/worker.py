@@ -22,7 +22,7 @@ BID_RECOVERY_CHECK_SECONDS = 30
 STALE_BID_RESERVATION_SECONDS = 300
 
 
-def recover_stale_bid_reservations(*, now=None, stale_after=STALE_BID_RESERVATION_SECONDS):
+def recover_stale_automation_reservations(*, now=None, stale_after=STALE_BID_RESERVATION_SECONDS):
     """Move abandoned sends to uncertain; never retry a request with an unknown outcome.
 
     A live dispatch refreshes Bid.updated immediately before outbound I/O. The
@@ -107,7 +107,7 @@ def once():
     """Single sequential pass, useful for operator diagnostics and existing callers."""
     now = int(time.time())
     expire_subscriptions(now=now)
-    recover_stale_bid_reservations(now=now)
+    recover_stale_automation_reservations(now=now)
     for uid, last_scan, claim_until, _, _ in active_accounts(now):
         if int(claim_until or 0) > now:
             continue
@@ -161,9 +161,9 @@ class WorkerScheduler:
             expire_subscriptions(now=now)
             self._expiry_at = monotonic
         if self._bid_recovery_at is None or monotonic - self._bid_recovery_at >= BID_RECOVERY_CHECK_SECONDS:
-            recovered = recover_stale_bid_reservations(now=now)
+            recovered = recover_stale_automation_reservations(now=now)
             if recovered:
-                log.warning('Recovered %s abandoned bid reservation(s) as uncertain; reconcile them in Freelancer before retrying', recovered)
+                log.warning('Recovered %s abandoned automation send(s) as uncertain; reconcile them in Freelancer before retrying', recovered)
             self._bid_recovery_at = monotonic
         for uid, future in list(self.in_flight.items()):
             if not future.done():
